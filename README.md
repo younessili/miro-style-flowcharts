@@ -14,7 +14,7 @@ A Claude Code skill that turns any process or business model into a clean, cross
 
 - **Table first, flow second.** It builds the roles × phases grid as scaffolding, then drops each action into the cell where its role and phase meet — the discipline that keeps swimlanes readable.
 - **An opinionated visual language.** Amber = a human step, white = an automated / AI-agent step. Diamonds are strictly yes/no. One start, one end. The chart *argues* who does what, it doesn't just draw boxes.
-- **It checks its own work.** A Playwright render pipeline lets the agent see its output at native resolution, catch defects (clipped text, broken arrows, crossings, lines leaving the table), and fix them in a loop before showing you anything.
+- **It checks its own work — deterministically.** A verification script audits the chart's geometry from the JSON (every connection, label, and route), then slices the PNG into native-resolution tiles the agent must inspect against a generated checklist. One budgeted pass, explicit known-issues disclosure, and a feedback ask at the end.
 
 ---
 
@@ -45,7 +45,7 @@ A 5-step method, not a template filler:
 | **Grid** | Lays the roles × phases table first and walks every action into its cell. An action that fits no cell flags a missing role/phase or a step that's too granular. |
 | **Route** | Plans connectors for zero crossings, ordering lanes so frequent hand-offs become short arrows, with empty corridors reserved for return loops. |
 | **Build** | Emits the Excalidraw JSON in order — table, then nodes lane by lane, then connectors and yes/no labels. |
-| **Verify** | Renders to PNG, inspects at native resolution, fixes defects, and repeats (2–4 passes) until clean. |
+| **Verify** | Runs a geometric audit straight off the JSON (dangling arrows, labels crossed by lines, escaped routes, as-drawn connection list), then one budgeted visual pass over auto-generated native-resolution tiles with a per-element checklist — and always ends by asking you to confirm the result. |
 
 The conventions it enforces — amber/white steps, yes/no-only diamonds, one start + one end, every line inside the table, plain-language labels — live in [`SKILL.md`](SKILL.md). Two reference files ship with it: [`template.excalidraw`](template.excalidraw) (a construction blueprint with every element pattern) and [`examples/hiring-process.excalidraw`](examples/hiring-process.excalidraw) (the worked example above).
 
@@ -59,7 +59,7 @@ Edit the conventions table in [`SKILL.md`](SKILL.md) to match your house style �
 
 ## Credits
 
-The visual-validation render pipeline is the open-source **[excalidraw-diagram](https://github.com/coleam00/excalidraw-diagram-skill)** skill by **[@coleam00](https://github.com/coleam00)** — this skill builds its swimlane methodology on top of it. Install it as described in [SETUP.md](SETUP.md); full credit for the renderer goes to Cole.
+The render pipeline is the open-source **[excalidraw-diagram](https://github.com/coleam00/excalidraw-diagram-skill)** skill by **[@coleam00](https://github.com/coleam00)** — this skill builds its swimlane methodology on top of it. Install it as described in [SETUP.md](SETUP.md); full credit for the renderer goes to Cole.
 
 Swimlane skill built by [Ali Younessi](https://aliyounessi.com) / OperateU.
 

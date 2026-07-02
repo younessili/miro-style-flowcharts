@@ -20,7 +20,7 @@ Build cross-functional swimlane flowcharts as Excalidraw JSON: **phases on the X
 2. **Write the grid as a markdown table first** (roles × phases) and place every action into a cell: walk each action through the cells top-left onward until role AND phase match. No match → you're missing a role/phase, or the action is too detailed — abstract it.
 3. **Plan connector routes on paper before any JSON.** Target zero line crossings. Keep corridors empty for return loops (top of a lane, bottom of a lane). One crossing is acceptable; two means re-route or re-order lanes. **Order lanes so roles that hand off frequently sit adjacent** — it turns long jumps into short arrows.
 4. **Build the JSON in sections, in this order:** (a) title + table (bands, header row, dividers, lane/phase labels, legend), (b) nodes lane by lane, (c) connectors + yes/no labels. Namespace seeds per section (100xxx, 200xxx…).
-5. **Render → inspect → fix → repeat** until clean (see Verify below).
+5. **Render → verify → fix** until the geometric audit is clean, then one budgeted visual pass (see Render & verify below).
 
 ## Conventions (non-negotiable)
 
@@ -56,18 +56,19 @@ Render with the excalidraw-diagram skill's renderer (installed per `SETUP.md`):
 cd ~/.claude/skills/excalidraw-diagram/references && uv run python render_excalidraw.py <file.excalidraw>
 ```
 
-The Read tool downscales big PNGs and **hides defects** — also inspect regions at native resolution (Playwright is in the renderer's venv):
+Then run the verification protocol — **`references/visual-verification.md`, mandatory, no exceptions**:
 
-```python
-# scroll-screenshot a region of the PNG at native size
-pg = browser.new_page(viewport={"width": W, "height": H})
-pg.goto("file://<file.png>")
-pg.evaluate("document.querySelector('img').style.width='<native px>px'")
-pg.evaluate("window.scrollTo(X, Y)")
-pg.screenshot(path="/tmp/crop.png")
+```bash
+uv run ~/.claude/skills/miro-flowchart/references/verify_flowchart.py <file.excalidraw> <file.png> --out verify_out
 ```
 
-Check: clipped/overflowing text, malformed arrowheads, arrows through shapes, ambiguous label attachment, lane/column membership of every node, any line leaving the table. Fix and re-render until clean — typically 2–4 passes.
+The script audits the geometry (dangling arrows, labels crossed by lines,
+escaped routes, convention breaches), prints the as-drawn connection list to
+diff against your grid, and slices the PNG into tiles + a per-element
+checklist manifest. Protocol budget: loop the free geometric gate until
+clean → ONE full visual pass over the tiles → fix → ONE targeted re-check →
+present with a mandatory feedback ask. The Read tool downscales big PNGs and
+hides defects — only ever judge the PNG through the generated crops.
 
 ## Common mistakes
 
@@ -76,7 +77,7 @@ Check: clipped/overflowing text, malformed arrowheads, arrows through shapes, am
 | Building chart + table together | Table first, then walk cells |
 | Decision with 3+ outputs or non-yes/no | Abstract to yes/no; note hidden complexity for a sub-chart |
 | Default `"arrow"` arrowheads | Always `"triangle"` (0.18.0 export bug) |
-| Trusting the downscaled preview | Native-res crops of every dense region |
+| Skipping the verification protocol (or eyeballing the full PNG instead of the tiles) | Run `verify_flowchart.py`; follow `references/visual-verification.md` |
 | A flow line leaving the table | Route returns through an internal corridor; keep everything inside the bands |
 | Labels/captions in arrow corridors | Plan corridors in step 3; labels hug their element |
 | Jargon in nodes (internal codenames) | Plain words; rename before drawing |
