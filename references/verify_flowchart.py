@@ -634,3 +634,197 @@ def write_report(chart: Chart, findings: list, edges: list, out_dir) -> Path:
     p = out_dir / "report.md"
     p.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return p
+
+
+def infer_transform(chart: Chart, png_size):
+    bx, by, bw, bh = chart.bbox
+    scale = png_size[0] / (bw + 2 * EXPORT_PAD)
+    return (scale, bx, by)
+
+
+def to_px(pt, transform):
+    scale, bx, by = transform
+    return ((pt[0] - bx + EXPORT_PAD) * scale,
+            (pt[1] - by + EXPORT_PAD) * scale)
+
+
+def _bbox_px(bbox, transform, margin=0):
+    x0, y0 = to_px((bbox[0], bbox[1]), transform)
+    x1, y1 = to_px((bbox[0] + bbox[2], bbox[1] + bbox[3]), transform)
+    return (x0 - margin, y0 - margin, x1 + margin, y1 + margin)
+
+
+def _clamp_box(box, size):
+    return (max(0, int(box[0])), max(0, int(box[1])),
+            min(size[0], int(box[2])), min(size[1], int(box[3])))
+
+
+def generate_crops(chart: Chart, png_path, findings, edges, out_dir,
+                   tile_px=2200) -> dict:
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    im = Image.open(png_path)
+    tr = infer_transform(chart, im.size)
+    scale = tr[0]
+
+    # element boxes in px, for content-aware tile skipping
+    el_boxes = [_bbox_px(n.bbox, tr) for n in chart.nodes]
+    el_boxes += [_bbox_px(l.bbox, tr) for l in chart.labels]
+    for a in chart.arrows:
+        xs = [p[0] for p in a.pts]; ys = [p[1] for p in a.pts]
+        el_boxes.append(_bbox_px((min(xs), min(ys),
+                                  max(xs) - min(xs), max(ys) - min(ys)), tr))
+
+    step = int(tile_px * 0.88)
+    cols = max(1, math.ceil(max(im.width - int(tile_px * 0.12), 1) / step))
+    rows = max(1, math.ceil(max(im.height - int(tile_px * 0.12), 1) / step))
+    tiles = []
+    for r in range(rows):
+        for c in range(cols):
+            box = _clamp_box((c * step, r * step,
+                              c * step + tile_px, r * step + tile_px),
+                             im.size)
+            if box[2] - box[0] < 40 or box[3] - box[1] < 40:
+                continue
+            has_content = any(not (b[2] <= box[0] or b[0] >= box[2]
+                                   or b[3] <= box[1] or b[1] >= box[3])
+                              for b in el_boxes)
+            if not has_content:
+                continue
+            name = f"tile-r{r}c{c}.png"
+            im.crop(box).save(out_dir / name)
+            tiles.append((name, box))
+
+    finding_crops = []
+    for i, f in enumerate(findings):
+        if f.severity == "INFO":
+            continue
+        box = _clamp_box(_bbox_px(f.bbox, tr, margin=150 * scale / 2),
+                         im.size)
+        if box[2] - box[0] < 10 or box[3] - box[1] < 10:
+            continue
+        name = f"finding-{i:02d}-{f.code}.png"
+        im.crop(box).save(out_dir / name)
+        finding_crops.append(name)
+
+    arrow_crops = []
+    for i, e in enumerate(edges):
+        xs = [p[0] for p in e.arrow.pts]; ys = [p[1] for p in e.arrow.pts]
+        length_px = (max(xs) - min(xs) + max(ys) - min(ys)) * scale
+        if length_px <= tile_px:
+            continue                     # fits in a tile; covered there
+        box = _clamp_box(_bbox_px((min(xs), min(ys), max(xs) - min(xs),
+                                   max(ys) - min(ys)), tr, margin=80 * scale),
+                         im.size)
+        name = f"arrow-{i:02d}.png"
+        crop = im.crop(box)
+        if max(crop.size) > 2600:        # keep corridor crops viewable
+            k = 2600 / max(crop.size)
+            crop = crop.resize((int(crop.width * k), int(crop.height * k)))
+        crop.save(out_dir / name)
+        arrow_crops.append(name)
+
+    return {"tiles": tiles, "finding_crops": finding_crops,
+            "arrow_crops": arrow_crops, "transform": tr}
+
+
+def write_manifest(chart: Chart, edges, tiles, transform, out_dir) -> Path:
+    out_dir = Path(out_dir)
+
+    def center_px(bbox):
+        return to_px((bbox[0] + bbox[2] / 2, bbox[1] + bbox[3] / 2),
+                     transform)
+
+    def home_tile(bbox):
+        cx, cy = center_px(bbox)
+        for name, box in tiles:
+            if box[0] <= cx < box[2] and box[1] <= cy < box[3]:
+                return name
+        return tiles[0][0] if tiles else "?"
+
+    per_tile: dict = {name: [] for name, _ in tiles}
+    for n in chart.nodes:
+        kind = {"rectangle": "step", "diamond": "decision",
+                "ellipse": "terminal"}[n.shape]
+        t = n.text.replace("\n", " ")
+        per_tile.setdefault(home_tile(n.bbox), []).append(
+            f'[{kind}] "{t}" — text fully inside? correct lane & column? '
+            f'fill matches human(amber)/automated(white)?')
+    for l in chart.labels:
+        if l.kind != "flow":
+            continue
+        per_tile.setdefault(home_tile(l.bbox), []).append(
+            f'[label] "{l.text}" — legible? not crossed by a line? clearly '
+            f'attached to ONE arrow?')
+    for e in edges:
+        xs = [p[0] for p in e.arrow.pts]; ys = [p[1] for p in e.arrow.pts]
+        mid = e.arrow.pts[len(e.arrow.pts) // 2]
+        src = e.src.text.replace("\n", " ") if e.src else "?"
+        dst = e.dst.text.replace("\n", " ") if e.dst else "?"
+        style = "dashed" if e.arrow.dashed else "solid"
+        per_tile.setdefault(home_tile((mid[0], mid[1], 0, 0)), []).append(
+            f'[arrow] "{src}" → "{dst}" ({style}) — single clean triangle '
+            f'head ON the target edge? no gap? nothing crossed?')
+
+    lines = ["# Visual pass manifest", "",
+             "View EVERY tile below and answer every question. Then view "
+             "every arrow-*.png corridor crop. Record pass/fail per item.",
+             ""]
+    for name, _ in tiles:
+        lines.append(f"## {name}")
+        items = per_tile.get(name, [])
+        if not items:
+            lines.append("- (context only — check nothing is clipped at "
+                         "tile edges)")
+        for it in items:
+            lines.append(f"- {it}")
+        lines.append("")
+    p = out_dir / "manifest.md"
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return p
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("chart", type=Path)
+    ap.add_argument("png", type=Path, nargs="?")
+    ap.add_argument("--out", type=Path, default=Path("verify_out"))
+    ap.add_argument("--no-crops", action="store_true")
+    ap.add_argument("--tile-px", type=int, default=2200)
+    args = ap.parse_args(argv)
+
+    if not args.chart.exists():
+        print(f"ERROR: {args.chart} not found", file=sys.stderr)
+        return 2
+    chart = load_chart(args.chart)
+    png_size = None
+    if args.png:
+        if not args.png.exists():
+            print(f"ERROR: {args.png} not found", file=sys.stderr)
+            return 2
+        from PIL import Image
+        Image.MAX_IMAGE_PIXELS = None
+        with Image.open(args.png) as im:
+            png_size = im.size
+
+    findings, edges = run_audit(chart, png_size)
+    report = write_report(chart, findings, edges, args.out)
+    n_err = sum(1 for f in findings if f.severity == "ERROR")
+    n_warn = sum(1 for f in findings if f.severity == "WARN")
+    print(f"{n_err} ERROR / {n_warn} WARN — {report}")
+
+    if args.png and not args.no_crops:
+        crops = generate_crops(chart, args.png, findings, edges, args.out,
+                               args.tile_px)
+        write_manifest(chart, edges, crops["tiles"], crops["transform"],
+                       args.out)
+        print(f"{len(crops['tiles'])} tiles, "
+              f"{len(crops['finding_crops'])} finding crops, "
+              f"{len(crops['arrow_crops'])} arrow crops → {args.out}/")
+    return 1 if n_err else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
