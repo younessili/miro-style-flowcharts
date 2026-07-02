@@ -35,6 +35,11 @@ ORPHAN_DIST = 100    # px: flow label farther than this from every arrow
 AMBIG_RATIO = 0.6    # d_nearest/d_second above this = ambiguous label
 AMBIG_WINDOW = 120   # px: second arrow must be within this to be a rival
 LABEL_NEAR = 90      # px: label counts as "attached" to an arrow within this
+LABEL_VPAD = 0.25    # fraction of label height inset top+bottom for D2 —
+                     # glyphs don't fill the line box, edge grazes are fine
+D2_MIN_RUN = 40      # px: a strike-through shorter than this (~5 glyphs at
+                     # 13px) stays legible; the hiring reference's "no" tag
+                     # sits centered on its own line (24px strike) by design
 CHAR_W = 0.60        # monospace glyph width factor × fontSize (fontFamily 3)
 TABLE_TOL = 6        # px: slack outside the table before flagging escape
 EXPORT_PAD = 10      # excalidraw exportToSvg default padding
@@ -270,4 +275,180 @@ def check_endpoints(chart: Chart, edges: list) -> list:
                         "D1", "WARN",
                         f"{style} arrow {which} overshoots {-d:.0f}px into "
                         f"node \"{node.text}\"", _pt_bbox(pt)))
+    return out
+
+
+def _rects_overlap(r1, r2, shrink=0.0):
+    x1, y1, w1, h1 = r1
+    x2, y2, w2, h2 = r2
+    return not (x1 + w1 - shrink <= x2 + shrink
+                or x2 + w2 - shrink <= x1 + shrink
+                or y1 + h1 - shrink <= y2 + shrink
+                or y2 + h2 - shrink <= y1 + shrink)
+
+
+def _seg_run_in_rect(a, b, rect) -> float:
+    """Approximate length of segment a-b lying inside rect (sampled)."""
+    length = math.hypot(b[0] - a[0], b[1] - a[1])
+    if length == 0:
+        return 0.0
+    # sample along the segment — robust and simple at our scales
+    steps = max(2, int(length / SAMPLE_STEP))
+    inside = sum(1 for i in range(steps + 1)
+                 if _inside(a[0] + (b[0] - a[0]) * i / steps,
+                            a[1] + (b[1] - a[1]) * i / steps, rect))
+    return length * inside / (steps + 1)
+
+
+def _label_arrow_dist(l: Label, a: Arrow) -> float:
+    """Distance from the label's text box (corners + center) to the arrow.
+
+    Center distance overstates separation for wide labels that hug their
+    line — e.g. the template's "loop back" annotation beside a long
+    vertical loop segment — and made D3 flag legitimate placements.
+    """
+    x, y, w, h = l.bbox
+    pts = [(x, y), (x + w, y), (x, y + h), (x + w, y + h),
+           (x + w / 2, y + h / 2)]
+    return min(arrow_dist(p, a) for p in pts)
+
+
+def check_label_collisions(chart: Chart) -> list:
+    out = []
+    flow = [l for l in chart.labels if l.kind == "flow"]
+    for l in flow:
+        lb = (l.bbox[0] + 2, l.bbox[1] + 2,
+              max(l.bbox[2] - 4, 1), max(l.bbox[3] - 4, 1))
+        # D2: an arrow polyline striking through enough of the text to bury
+        # it. Glyphs don't fill the text box vertically (line-height
+        # padding), so inset LABEL_VPAD of the height per side; and a short
+        # strike stays legible — the hiring reference's "no" tag has its own
+        # line 1px from the box center yet renders fine, so length (not
+        # depth) is what separates "on the line" from "buried".
+        vin = l.bbox[3] * LABEL_VPAD
+        d2box = (l.bbox[0] + 2, l.bbox[1] + vin,
+                 max(l.bbox[2] - 4, 1), max(l.bbox[3] - 2 * vin, 1))
+        for a in chart.arrows:
+            run = sum(_seg_run_in_rect(a.pts[i], a.pts[i + 1], d2box)
+                      for i in range(len(a.pts) - 1))
+            if run > D2_MIN_RUN:
+                out.append(Finding(
+                    "D2", "ERROR",
+                    f"label \"{l.text}\" is crossed by an arrow line for "
+                    f"~{run:.0f}px — illegible", l.bbox))
+                break
+        # D14: label sitting on a node
+        cx, cy = l.bbox[0] + l.bbox[2] / 2, l.bbox[1] + l.bbox[3] / 2
+        for n in chart.nodes:
+            corners = [(lb[0], lb[1]), (lb[0] + lb[2], lb[1]),
+                       (lb[0], lb[1] + lb[3]), (lb[0] + lb[2], lb[1] + lb[3]),
+                       (cx, cy)]
+            if any(signed_dist(p, n) < -2 for p in corners):
+                out.append(Finding(
+                    "D14", "ERROR",
+                    f"label \"{l.text}\" overlaps node \"{n.text}\"",
+                    l.bbox))
+                break
+        # D3: orphan / ambiguous attachment
+        dists = sorted(_label_arrow_dist(l, a) for a in chart.arrows)
+        if not dists or dists[0] > ORPHAN_DIST:
+            out.append(Finding(
+                "D3", "WARN",
+                (f"label \"{l.text}\" is {dists[0]:.0f}px from the nearest "
+                 f"arrow — orphaned") if dists else
+                f"label \"{l.text}\" has no arrows to attach to",
+                l.bbox))
+        elif (len(dists) > 1 and dists[1] <= AMBIG_WINDOW
+              and dists[0] / max(dists[1], 1e-9) > AMBIG_RATIO):
+            out.append(Finding(
+                "D3", "WARN",
+                f"label \"{l.text}\" is ambiguous — {dists[0]:.0f}px vs "
+                f"{dists[1]:.0f}px from two arrows", l.bbox))
+    return out
+
+
+def check_arrow_crossings(chart: Chart, edges: list) -> list:
+    out = []
+    for e in edges:
+        skip = {id(n.el) for n in (e.src, e.dst) if n is not None}
+        for n in chart.nodes:
+            if id(n.el) in skip:
+                continue
+            hit = False
+            for i in range(len(e.arrow.pts) - 1):
+                a, b = e.arrow.pts[i], e.arrow.pts[i + 1]
+                length = math.hypot(b[0] - a[0], b[1] - a[1])
+                steps = max(2, int(length / SAMPLE_STEP))
+                for s in range(steps + 1):
+                    t = s / steps
+                    p = (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+                    if signed_dist(p, n) < -CROSS_TOL:
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                src = e.src.text if e.src else "?"
+                dst = e.dst.text if e.dst else "?"
+                out.append(Finding(
+                    "D4", "ERROR",
+                    f"arrow \"{src}\" → \"{dst}\" passes through node "
+                    f"\"{n.text}\"", n.bbox))
+    return out
+
+
+def check_node_layout(chart: Chart) -> list:
+    out = []
+    ns = chart.nodes
+    for i in range(len(ns)):
+        for j in range(i + 1, len(ns)):
+            if _rects_overlap(ns[i].bbox, ns[j].bbox, shrink=2):
+                out.append(Finding(
+                    "D5", "ERROR",
+                    f"nodes \"{ns[i].text}\" and \"{ns[j].text}\" overlap",
+                    ns[i].bbox))
+    lane_bands = sorted(chart.bands, key=lambda b: b.get("y", 0))[1:]
+    for n in ns:
+        y0, y1 = n.bbox[1], n.bbox[1] + n.bbox[3]
+        fits = any(b.get("y", 0) - 4 <= y0 and
+                   y1 <= b.get("y", 0) + abs(b.get("height", 0)) + 4
+                   for b in lane_bands)
+        if lane_bands and not fits:
+            out.append(Finding(
+                "D6", "WARN",
+                f"node \"{n.text}\" straddles a lane boundary — ambiguous "
+                f"lane membership", n.bbox))
+    return out
+
+
+def check_escapes(chart: Chart) -> list:
+    out = []
+    tx, ty, tw, th = chart.table
+    box = (tx - TABLE_TOL, ty - TABLE_TOL, tw + 2 * TABLE_TOL,
+           th + 2 * TABLE_TOL)
+    for a in chart.arrows:
+        for p in a.pts:
+            if not _inside(p[0], p[1], box):
+                out.append(Finding(
+                    "D7", "ERROR",
+                    f"arrow point ({p[0]:.0f},{p[1]:.0f}) is outside the "
+                    f"table — route it through an internal corridor",
+                    _pt_bbox(p)))
+                break
+    for n in chart.nodes:
+        if not (_inside(n.bbox[0], n.bbox[1], box)
+                and _inside(n.bbox[0] + n.bbox[2],
+                            n.bbox[1] + n.bbox[3], box)):
+            out.append(Finding(
+                "D7", "ERROR",
+                f"node \"{n.text}\" sits outside the table", n.bbox))
+    for l in chart.labels:
+        if l.kind != "flow":
+            continue
+        if not (_inside(l.bbox[0], l.bbox[1], box)
+                and _inside(l.bbox[0] + l.bbox[2],
+                            l.bbox[1] + l.bbox[3], box)):
+            out.append(Finding(
+                "D7", "ERROR",
+                f"label \"{l.text}\" sits outside the table", l.bbox))
     return out
