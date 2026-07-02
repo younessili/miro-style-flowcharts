@@ -168,3 +168,106 @@ def load_chart(path) -> Chart:
 
     return Chart(els, nodes, arrows, labels, bands, dividers,
                  unclassified, table, full_bbox(els))
+
+
+@dataclass
+class Finding:
+    code: str
+    severity: str  # ERROR | WARN | INFO
+    message: str
+    bbox: tuple    # logical coords, for targeted crops
+
+
+@dataclass
+class Edge:
+    arrow: Arrow
+    src: Node | None
+    dst: Node | None
+    labels: list
+
+
+def signed_dist(pt, node) -> float:
+    """Distance from pt to the node's boundary. Negative = inside."""
+    x, y = pt
+    bx, by, w, h = node.bbox
+    cx, cy = bx + w / 2, by + h / 2
+    if node.shape == "rectangle":
+        dx = max(bx - x, x - bx - w)
+        dy = max(by - y, y - by - h)
+        if dx <= 0 and dy <= 0:
+            return max(dx, dy)
+        return math.hypot(max(dx, 0), max(dy, 0))
+    nx = (x - cx) / (w / 2 if w else 1)
+    ny = (y - cy) / (h / 2 if h else 1)
+    m = (abs(nx) + abs(ny)) if node.shape == "diamond" else math.hypot(nx, ny)
+    return (m - 1) * min(w, h) / 2
+
+
+def pt_seg_dist(p, a, b) -> float:
+    px, py = p
+    ax, ay = a
+    bx, by = b
+    dx, dy = bx - ax, by - ay
+    L2 = dx * dx + dy * dy
+    if L2 == 0:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / L2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def arrow_dist(pt, arrow: Arrow) -> float:
+    return min(pt_seg_dist(pt, arrow.pts[i], arrow.pts[i + 1])
+               for i in range(len(arrow.pts) - 1)) if len(arrow.pts) > 1 \
+        else math.hypot(pt[0] - arrow.pts[0][0], pt[1] - arrow.pts[0][1])
+
+
+def attach(pt, nodes) -> Node | None:
+    """The node whose boundary this endpoint touches, or None."""
+    best, best_d = None, float("inf")
+    for n in nodes:
+        d = signed_dist(pt, n)
+        if -INSIDE_TOL <= d <= EDGE_TOL and abs(d) < abs(best_d):
+            best, best_d = n, d
+    return best
+
+
+def make_edges(chart: Chart) -> list:
+    flow_labels = [l for l in chart.labels if l.kind == "flow"]
+    edges = []
+    for a in chart.arrows:
+        src = attach(a.pts[0], chart.nodes)
+        dst = attach(a.pts[-1], chart.nodes)
+        near = [l for l in flow_labels
+                if arrow_dist((l.bbox[0] + l.bbox[2] / 2,
+                               l.bbox[1] + l.bbox[3] / 2), a) <= LABEL_NEAR]
+        edges.append(Edge(a, src, dst, near))
+    return edges
+
+
+def _pt_bbox(pt, pad=40):
+    return (pt[0] - pad, pt[1] - pad, 2 * pad, 2 * pad)
+
+
+def check_endpoints(chart: Chart, edges: list) -> list:
+    out = []
+    for e in edges:
+        style = "dashed" if e.arrow.dashed else "solid"
+        for which, pt, node in (("start", e.arrow.pts[0], e.src),
+                                ("end", e.arrow.pts[-1], e.dst)):
+            if node is None:
+                d = min((abs(signed_dist(pt, n)) for n in chart.nodes),
+                        default=float("inf"))
+                out.append(Finding(
+                    "D1", "ERROR",
+                    f"{style} arrow {which} at ({pt[0]:.0f},{pt[1]:.0f}) "
+                    f"touches no node (nearest boundary {d:.0f}px away) — "
+                    f"dangling arrowhead or arrow to nowhere",
+                    _pt_bbox(pt)))
+            else:
+                d = signed_dist(pt, node)
+                if d < -INSIDE_TOL:
+                    out.append(Finding(
+                        "D1", "WARN",
+                        f"{style} arrow {which} overshoots {-d:.0f}px into "
+                        f"node \"{node.text}\"", _pt_bbox(pt)))
+    return out
