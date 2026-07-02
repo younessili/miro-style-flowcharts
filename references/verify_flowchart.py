@@ -452,3 +452,185 @@ def check_escapes(chart: Chart) -> list:
                 "D7", "ERROR",
                 f"label \"{l.text}\" sits outside the table", l.bbox))
     return out
+
+
+def check_conventions(chart: Chart, edges: list) -> list:
+    out = []
+    # D8: bound text overflow risk
+    by_id = {n.el.get("id"): n for n in chart.nodes}
+    for e in chart.elements:
+        if e.get("type") != "text" or not e.get("containerId"):
+            continue
+        n = by_id.get(e["containerId"])
+        if n is None:
+            continue
+        fs = e.get("fontSize", 16)
+        lines = (e.get("text") or "").split("\n")
+        est_w = max((len(ln) for ln in lines), default=0) * fs * CHAR_W
+        pad = 16
+        if est_w > n.bbox[2] - pad:
+            out.append(Finding(
+                "D8", "WARN",
+                f"text in \"{n.text}\" is ~{est_w:.0f}px wide for a "
+                f"{n.bbox[2]:.0f}px box — likely clipped in the PNG",
+                n.bbox))
+        if len(lines) > 2:
+            out.append(Finding(
+                "D8", "WARN",
+                f"node \"{n.text}\" has {len(lines)} text lines (max 2)",
+                n.bbox))
+    # D9: arrowheads
+    for a in chart.arrows:
+        if a.el.get("endArrowhead") != "triangle":
+            out.append(Finding(
+                "D9", "ERROR",
+                f"arrow at ({a.pts[0][0]:.0f},{a.pts[0][1]:.0f}) has "
+                f"endArrowhead={a.el.get('endArrowhead')!r} — must be "
+                f"\"triangle\" (0.18.0 export bug)", _pt_bbox(a.pts[-1])))
+    # D10: diamond exits
+    yesno = re.compile(r"^(yes|no)\b", re.IGNORECASE)
+    for n in chart.nodes:
+        if n.shape != "diamond":
+            continue
+        exits = [e for e in edges if e.src is n and not e.arrow.dashed]
+        if len(exits) > 2:
+            out.append(Finding(
+                "D10", "ERROR",
+                f"diamond \"{n.text}\" has {len(exits)} solid exits "
+                f"(max 2, yes/no)", n.bbox))
+        for e in exits:
+            if not any(yesno.match(l.text.strip()) for l in e.labels):
+                dst = e.dst.text if e.dst else "?"
+                out.append(Finding(
+                    "D10", "WARN",
+                    f"diamond \"{n.text}\" exit toward \"{dst}\" has no "
+                    f"yes/no label nearby", n.bbox))
+    # D11: exactly one start, one end
+    ellipses = [n for n in chart.nodes if n.shape == "ellipse"]
+    starts = [n for n in ellipses
+              if not any(e.dst is n and not e.arrow.dashed for e in edges)]
+    ends = [n for n in ellipses
+            if not any(e.src is n and not e.arrow.dashed for e in edges)]
+    if len(ellipses) != 2 or len(starts) != 1 or len(ends) != 1:
+        out.append(Finding(
+            "D11", "ERROR",
+            f"expected exactly 1 start + 1 end ellipse; found "
+            f"{len(ellipses)} ellipses ({len(starts)} start-like, "
+            f"{len(ends)} end-like)", chart.table))
+    return out
+
+
+def check_staleness(chart: Chart, png_size) -> list:
+    bw, bh = chart.bbox[2], chart.bbox[3]
+    if not bw or not bh or not png_size:
+        return []
+    scale = png_size[0] / (bw + 2 * EXPORT_PAD)
+    expected_h = (bh + 2 * EXPORT_PAD) * scale
+    if abs(expected_h - png_size[1]) > max(6.0, 0.015 * png_size[1]):
+        return [Finding(
+            "D12", "ERROR",
+            f"PNG {png_size[0]}x{png_size[1]} does not match JSON bbox "
+            f"{bw:.0f}x{bh:.0f} (expected height ~{expected_h:.0f}) — "
+            f"stale render? Re-render before verifying.", chart.bbox)]
+    return []
+
+
+def _graph_notes(chart: Chart, edges: list) -> list:
+    out = []
+    solid = [(e.src, e.dst) for e in edges
+             if not e.arrow.dashed and e.src and e.dst]
+    ellipses = [n for n in chart.nodes if n.shape == "ellipse"]
+    starts = [n for n in ellipses
+              if not any(d is n for _, d in solid)]
+    if starts:
+        reach = set()
+        frontier = [id(starts[0].el)]
+        adj = {}
+        for s, d in solid:
+            adj.setdefault(id(s.el), []).append(id(d.el))
+        while frontier:
+            cur = frontier.pop()
+            if cur in reach:
+                continue
+            reach.add(cur)
+            frontier.extend(adj.get(cur, []))
+        for n in chart.nodes:
+            if id(n.el) not in reach and n.shape != "ellipse":
+                has_dashed = any((e.src is n or e.dst is n) and e.arrow.dashed
+                                 for e in edges)
+                if not has_dashed:
+                    out.append(Finding(
+                        "D13", "WARN",
+                        f"node \"{n.text}\" is unreachable from the start "
+                        f"via solid arrows", n.bbox))
+    for n in chart.nodes:
+        if n.shape == "ellipse":
+            continue
+        outgoing = any(s is n for s, _ in solid)
+        dashed_out = any(e.src is n and e.arrow.dashed for e in edges)
+        if not outgoing and not dashed_out:
+            incoming = any(d is n for _, d in solid)
+            if incoming:
+                out.append(Finding(
+                    "D13", "WARN",
+                    f"node \"{n.text}\" is a dead end — chain must reach the "
+                    f"end ellipse or continue dashed", n.bbox))
+    return out
+
+
+def run_audit(chart: Chart, png_size=None):
+    edges = make_edges(chart)
+    findings = (check_endpoints(chart, edges)
+                + check_label_collisions(chart)
+                + check_arrow_crossings(chart, edges)
+                + check_node_layout(chart)
+                + check_escapes(chart)
+                + check_conventions(chart, edges)
+                + _graph_notes(chart, edges))
+    if png_size:
+        findings += check_staleness(chart, png_size)
+    for u in chart.unclassified:
+        findings.append(Finding(
+            "D0", "INFO",
+            f"unclassified {u.get('type')} at ({u.get('x', 0):.0f},"
+            f"{u.get('y', 0):.0f}) — not a band, no bound text (legend "
+            f"swatch is fine; a node missing its text is not)", el_bbox(u)))
+    order = {"ERROR": 0, "WARN": 1, "INFO": 2}
+    findings.sort(key=lambda f: (order[f.severity], f.code))
+    return findings, edges
+
+
+def write_report(chart: Chart, findings: list, edges: list, out_dir) -> Path:
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lines = ["# Geometric audit", ""]
+    n_err = sum(1 for f in findings if f.severity == "ERROR")
+    n_warn = sum(1 for f in findings if f.severity == "WARN")
+    lines.append(f"**{n_err} ERROR / {n_warn} WARN / "
+                 f"{len(findings) - n_err - n_warn} INFO** — fix every ERROR "
+                 f"(and ideally every WARN) in the JSON, re-render, and "
+                 f"re-run before the visual pass.")
+    lines.append("")
+    for sev in ("ERROR", "WARN", "INFO"):
+        group = [f for f in findings if f.severity == sev]
+        if not group:
+            continue
+        lines.append(f"## {sev}")
+        for f in group:
+            lines.append(f"- **{f.code}** {f.message}")
+        lines.append("")
+    lines.append("## As-drawn connections")
+    lines.append("")
+    lines.append("Diff this against your intended flow (the roles × phases "
+                 "grid). Wrong source/target = fix the JSON.")
+    lines.append("")
+    for e in edges:
+        src = f'"{e.src.text}"' if e.src else "∅ NOWHERE"
+        dst = f'"{e.dst.text}"' if e.dst else "∅ NOWHERE"
+        style = "dashed" if e.arrow.dashed else "solid"
+        lab = (" [" + ", ".join(l.text.replace("\n", " ") for l in e.labels)
+               + "]") if e.labels else ""
+        lines.append(f"- {src} → {dst} ({style}){lab}")
+    p = out_dir / "report.md"
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return p
