@@ -1,6 +1,6 @@
 # Setup
 
-About 5 minutes, done once. This skill is the swimlane *methodology*; it uses a separate open-source skill ([excalidraw-diagram](https://github.com/coleam00/excalidraw-diagram-skill) by [@coleam00](https://github.com/coleam00)) as its render-and-self-check engine. You install both into `~/.claude/skills/`.
+About 5 minutes, done once. This skill is the swimlane *methodology*; it uses a separate open-source skill ([excalidraw-diagram](https://github.com/coleam00/excalidraw-diagram-skill) by [@coleam00](https://github.com/coleam00)) as its render engine. You install both into `~/.claude/skills/`.
 
 > **Easiest path:** tell Claude Code *"read SETUP.md and set everything up for me."* It will run the steps below. Or do it manually:
 
@@ -16,7 +16,7 @@ From your clone of this repo:
 
 ```bash
 mkdir -p ~/.claude/skills/miro-flowchart
-cp -R SKILL.md template.excalidraw template.png examples ~/.claude/skills/miro-flowchart/
+cp -R SKILL.md template.excalidraw template.png examples references ~/.claude/skills/miro-flowchart/
 ```
 
 (The folder must be `miro-flowchart` so the `/miro-flowchart` command resolves.)
@@ -61,6 +61,15 @@ uv run python render_excalidraw.py ~/.claude/skills/miro-flowchart/examples/hiri
 ```
 
 A PNG next to the `.excalidraw` file = you're done. (If it times out, step 3 didn't take.)
+
+Then check the verification script:
+
+```bash
+uv run ~/.claude/skills/miro-flowchart/references/verify_flowchart.py \
+  ~/.claude/skills/miro-flowchart/examples/hiring-process.excalidraw
+```
+
+Expected output: `0 ERROR / 0 WARN — verify_out/report.md`
 
 ## Use it
 
